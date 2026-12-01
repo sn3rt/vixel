@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import json
 import os
 import pathlib
 import shlex
@@ -147,6 +148,44 @@ def default_route_interfaces(run: Callable = subprocess.run) -> set[str]:
     return interfaces
 
 
+def foreign_subnet_conflicts(networks: list[ManagedNetwork],
+                             run: Callable = subprocess.run) -> list[str]:
+    """Describe addresses on other interfaces that fall inside a camera subnet.
+
+    This catches, for example, an LTE or Wi-Fi router handing out the same
+    range as a camera port, which lets camera traffic leave through the wrong
+    NIC. A broader network whose own address lies outside the camera subnet
+    (a VPN 10.0.0.0/8, for example) is harmless: the camera NIC's longer
+    prefix still wins, so it is not reported.
+    """
+    result = run(
+        ["ip", "-j", "-4", "addr", "show"],
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    try:
+        interfaces = json.loads(result.stdout or "[]")
+    except ValueError as error:
+        raise NetworkSetupError(f"cannot parse host addresses: {error}") from error
+    conflicts = []
+    for network in networks:
+        subnet = ipaddress.ip_interface(network.host_cidr).network
+        for interface in interfaces:
+            name = str(interface.get("ifname", ""))
+            if name in ("lo", network.interface):
+                continue
+            for entry in interface.get("addr_info", []):
+                if entry.get("family") != "inet":
+                    continue
+                address = ipaddress.ip_interface(f"{entry['local']}/{entry['prefixlen']}")
+                if address.ip in subnet:
+                    conflicts.append(
+                        f"{network.network_id} subnet {subnet} overlaps {name} address {address}"
+                    )
+    return conflicts
+
+
 def commands_for(network: ManagedNetwork, profile_exists: bool,
                  activate: bool = True) -> list[list[str]]:
     commands: list[list[str]] = []
@@ -193,6 +232,18 @@ def apply_networks(machine_file: str, dry_run: bool = False,
                    run: Callable = subprocess.run) -> None:
     networks = load_networks(machine_file)
     defaults = default_route_interfaces(run)
+    # Warn instead of failing: this also runs as a boot service, and refusing
+    # here would leave every camera link unconfigured.
+    try:
+        conflicts = foreign_subnet_conflicts(networks, run)
+    except (NetworkSetupError, subprocess.CalledProcessError, OSError) as error:
+        print(f"warning: cannot check camera subnet conflicts: {error}", file=sys.stderr)
+        conflicts = []
+    for conflict in conflicts:
+        print(
+            f"warning: {conflict}; camera traffic may use the wrong interface",
+            file=sys.stderr,
+        )
     existing = profile_names(run) if not dry_run else set()
     for command in host_tuning_commands(machine_file):
         if dry_run:
@@ -324,6 +375,13 @@ def main(argv=None) -> int:
     try:
         if args.command == "validate":
             networks = load_networks(args.machine_file)
+            conflicts = foreign_subnet_conflicts(networks)
+            if conflicts:
+                raise NetworkSetupError(
+                    "camera subnet is also used by another interface: "
+                    + "; ".join(conflicts)
+                    + " (choose an unused host_cidr; see docs/networking.md)"
+                )
             require_linuxptp()
             print(
                 f"Valid configuration for {len(networks)} managed network(s); "

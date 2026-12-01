@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ipaddress
 import json
 from pathlib import Path
 import subprocess
@@ -32,6 +33,9 @@ class PortStatus:
     profile_configured: bool = False
     error: str = ""
     updated_at: float = 0.0
+    # "<interface> <address>/<prefix>" entries on other interfaces that claim
+    # this port's camera subnet, e.g. an LTE router using the same range.
+    conflicts: tuple[str, ...] = ()
 
 
 class PortStatusMonitor:
@@ -51,6 +55,7 @@ class PortStatusMonitor:
             str(network_id): {
                 "interface": str(network["interface"]),
                 "host_cidr": str(network["host_cidr"]),
+                "subnet": ipaddress.ip_interface(str(network["host_cidr"])).network,
             }
             for network_id, network in networks.items()
         }
@@ -130,6 +135,7 @@ class PortStatusMonitor:
                 profile_configured=self._profile_configured.get(network_id, False),
                 error="; ".join(errors),
                 updated_at=now,
+                conflicts=self._conflicts(interface, network["subnet"]),
             )
 
         with self._lock:
@@ -189,6 +195,21 @@ class PortStatusMonitor:
                     f"NetworkManager profile probe failed: {error}"
                 )
 
+    def _conflicts(
+        self, interface: str, subnet: ipaddress.IPv4Network
+    ) -> tuple[str, ...]:
+        # Same rule as vixel_network's foreign_subnet_conflicts: an address on
+        # another interface inside the camera subnet steals camera traffic. A
+        # broader network with its address outside the subnet loses to the
+        # camera NIC's longer prefix and is not a conflict.
+        return tuple(
+            f"{name} {address}"
+            for name, addresses in sorted(self._addresses.items())
+            if name not in ("lo", interface)
+            for address in addresses
+            if ipaddress.ip_interface(address).ip in subnet
+        )
+
     @staticmethod
     def _parse_ip_addresses(output: str) -> dict[str, tuple[str, ...]]:
         result: dict[str, tuple[str, ...]] = {}
@@ -212,6 +233,7 @@ class PortStatusMonitor:
                 status.addresses,
                 status.profile_configured,
                 status.error,
+                status.conflicts,
             )
             for network_id, status in statuses.items()
         }

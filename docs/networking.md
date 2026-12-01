@@ -80,6 +80,95 @@ occupied port is reported as a replacement and needs operator confirmation.
 addresses from the configured pool up to `switched_max_devices`. Use separate,
 non-overlapping subnets for every managed interface.
 
+## Choosing camera subnets
+
+Camera subnets must also stay clear of every *other* network the computer may
+join. A field internet link, such as an LTE/SIM Wi-Fi hotspot or a USB modem, or
+a site or office network, hands out addresses by DHCP. If those land inside a
+camera subnet, the kernel has two routes for the same range, and camera traffic
+and GVCP discovery can leave through the wrong interface.
+
+Use `10.213.N.0/24`, one /24 per camera port, with the host on `.1` and the camera
+pool in `.11`–`.42`:
+
+| Port | `host_cidr` | `address_pool` |
+|---|---|---|
+| `camera_link_0` | `10.213.0.1/24` | `10.213.0.11`–`10.213.0.42` |
+| `camera_link_1` | `10.213.1.1/24` | `10.213.1.11`–`10.213.1.42` |
+
+Avoid ranges that routers and common software use by default:
+
+| Range | Commonly used by |
+|---|---|
+| `192.168.0.x`–`192.168.11.x`, `192.168.100.x`, `192.168.178.x` | Home, office, and LTE routers (for example `192.168.8.x` on Huawei and GL.iNet, `192.168.11.x` on Buffalo) |
+| `10.0.x.x`, `10.1.x.x`, `10.10.x.x` | Routers and site networks |
+| `10.42.x.x` | NetworkManager hotspot sharing, k3s |
+| `10.8.x.x` | OpenVPN |
+| `10.96.x.x`, `10.244.x.x` | Kubernetes |
+| `172.17.x.x`–`172.31.x.x` | Docker networks |
+| `100.64.0.0/10` | Mobile-carrier NAT, Tailscale/NetBird-style overlays |
+| `169.254.0.0/16` | Link-local fallback |
+
+Only an address *inside* a camera subnet conflicts. A broader network whose
+own address lies outside the subnet, such as a VPN on `10.8.0.2/8`, is
+harmless: the camera interface's /24 is more specific and still wins.
+
+Vixel checks this on the running host:
+
+- `vixel-network-setup validate` fails when any other interface holds an
+  address inside a managed camera subnet.
+- `vixel-network-setup apply` prints the same finding as a `warning:` and
+  continues, so the boot service never leaves camera links unconfigured.
+- The dashboard port card switches to `address_conflict` and names the other
+  interface while the clash lasts, for example after a hotspot connects.
+
+If a hotspot clashes in the field and you cannot re-address the cameras yet,
+change the hotspot's LAN range in its admin page instead.
+
+## Re-addressing an existing machine
+
+Each enrolled camera's address is stored as `assigned_address` in the runtime
+inventory. The registry rejects addresses outside their port's `host_cidr`, so
+change both files together:
+
+1. Stop the Vixel stack.
+2. Edit the static configuration and set the new `host_cidr` and `address_pool`
+   for every port:
+
+   ```bash
+   ros2 run vixel_manager vixel -- config edit
+   ```
+
+3. Find the inventory with `ros2 run vixel_manager vixel -- config paths`,
+   back it up, and move each port's addresses to the new prefix. The last
+   octet stays the same, so cameras keep their pool position. Run once per
+   port, adjusting both prefixes, and prefix the commands with `sudo` when the
+   inventory is under `/var/lib/vixel`:
+
+   ```bash
+   inventory=/var/lib/vixel/inventory.yaml
+   cp -p "$inventory" "$inventory.before-readdress"
+   sed -i 's/^\( *assigned_address: \)192\.168\.10\./\110.213.0./' "$inventory"
+   ```
+
+4. Validate both files and the host, then apply:
+
+   ```bash
+   ros2 run vixel_manager vixel -- config validate
+   ros2 run vixel_network vixel-network-setup -- \
+     --machine-file /etc/vixel/machine.yaml validate
+   ros2 run vixel_network vixel-network-setup -- \
+     --machine-file /etc/vixel/machine.yaml apply --dry-run
+   sudo env "PYTHONPATH=$PYTHONPATH" \
+     "$(ros2 pkg prefix vixel_network)/lib/vixel_network/vixel-network-setup" \
+     --machine-file /etc/vixel/machine.yaml apply
+   ```
+
+5. Start the stack. The GenICam provider sees that each camera's current
+   address differs from its assignment and moves it with a volatile GVCP
+   ForceIP (`Restoring <sensor> by GVCP ForceIP` in the log). Camera persistent
+   IP settings are not changed.
+
 ## Boot setup
 
 After validating the configuration, provision both boot services once:

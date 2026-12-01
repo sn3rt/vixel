@@ -12,6 +12,7 @@ from vixel_manager.manager_node import (
     _runtime_sensor_is_ready,
 )
 from vixel_manager.camera_profiles import CameraProfileError
+from vixel_manager.port_status import PortStatus
 from vixel_manager.registry import RegistryError
 
 
@@ -336,6 +337,40 @@ def test_runtime_capture_sensor_waits_until_pipeline_is_prepared():
     assert not _runtime_sensor_is_ready(sensor, "capture")
     sensor.capture_ready = True
     assert _runtime_sensor_is_ready(sensor, "capture")
+
+
+def test_port_reports_address_conflict_when_another_interface_uses_its_subnet():
+    manager = InventoryManager.__new__(InventoryManager)
+    manager._clock = Clock()
+    manager.observations = {}
+    manager.registry = SimpleNamespace(
+        port_mode=lambda _network_id: "direct",
+        port_capacity=lambda _network_id: 1,
+    )
+    status = PortStatus(
+        present=True,
+        actual_mac="02:00:00:00:00:02",
+        link_up=True,
+        addresses=("10.213.0.1/24",),
+        profile_configured=True,
+        conflicts=("wlp2s0 10.213.0.57/24",),
+    )
+
+    message = manager._managed_port_message(
+        "camera_link_0",
+        {
+            "interface": "enp7s0",
+            "interface_mac": "02:00:00:00:00:02",
+            "approved": True,
+            "host_cidr": "10.213.0.1/24",
+        },
+        snapshot={"sensors": {}},
+        port_status=status,
+    )
+
+    assert message.lifecycle_state == "address_conflict"
+    assert message.configured and message.link_up
+    assert "10.213.0.0/24 is also used by wlp2s0 10.213.0.57/24" in message.last_error
 
 
 def test_online_sensor_uses_probed_runtime_capabilities():

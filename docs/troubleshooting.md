@@ -30,6 +30,24 @@ For USB cameras, distinguish USB3 Vision models from proprietary USB models.
 Being connected over USB 3 does not by itself make a camera USB3 Vision or
 Aravis-compatible.
 
+## Port shows `address_conflict`
+
+Another interface holds an address inside the port's camera subnet. Typical
+causes are an LTE/SIM Wi-Fi hotspot, a USB modem, or a site network handing out
+the same range. Camera traffic and discovery can then leave through the wrong
+interface. The port card names the other interface; confirm with:
+
+```bash
+ip -br -4 addr
+ros2 run vixel_network vixel-network-setup -- \
+  --machine-file /etc/vixel/machine.yaml validate
+```
+
+Move the cameras to an unused range such as `10.213.N.0/24` (see
+[Choosing camera subnets](networking.md#choosing-camera-subnets) and
+[Re-addressing an existing machine](networking.md#re-addressing-an-existing-machine)),
+or change the other network's LAN range.
+
 ## Incomplete GigE frames
 
 Incomplete buffers usually mean dropped UDP packets. Check all of the following:

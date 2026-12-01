@@ -1423,7 +1423,19 @@ class InventoryManager(Node):
         message.configured = (
             message.host_cidr in port_status.addresses or port_status.profile_configured
         )
-        if not message.configured:
+        if port_status.conflicts:
+            # Another interface (e.g. an LTE/Wi-Fi router) claims this camera
+            # subnet, so camera traffic can leave through the wrong NIC.
+            subnet = ipaddress.ip_interface(message.host_cidr).network
+            message.lifecycle_state = "address_conflict"
+            message.last_error = (
+                f"Camera subnet {subnet} is also used by "
+                f"{', '.join(port_status.conflicts)}; "
+                "change host_cidr or the other network's range"
+            )
+            if port_status.error:
+                message.last_error += f"; {port_status.error}"
+        elif not message.configured:
             message.lifecycle_state = "unconfigured"
             message.last_error = "Run vixel-network-setup apply"
             if port_status.error:

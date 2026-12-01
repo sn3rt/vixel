@@ -11,6 +11,9 @@ host_tuning:
   udp_receive_buffer_bytes: 33554432
   netdev_max_backlog: 4096
 
+# Camera subnets use 10.213.N.0/24, one /24 per port. Routers and LTE/Wi-Fi
+# hotspots rarely hand out this range, unlike 192.168.0-11.x, so connecting a
+# field internet link does not steal camera traffic. See docs/networking.md.
 managed_networks:
   camera_link_0:
     interface: enp2s0
@@ -18,8 +21,8 @@ managed_networks:
     approved: true
     auto_enroll: true
     mode: direct
-    host_cidr: 192.168.10.1/24
-    address_pool: {start: 192.168.10.11, end: 192.168.10.42}
+    host_cidr: 10.213.0.1/24
+    address_pool: {start: 10.213.0.11, end: 10.213.0.42}
     max_devices: 1
     switched_max_devices: 32
     mtu: 9000
@@ -37,8 +40,8 @@ managed_networks:
     approved: true
     auto_enroll: true
     mode: switched
-    host_cidr: 192.168.11.1/24
-    address_pool: {start: 192.168.11.11, end: 192.168.11.42}
+    host_cidr: 10.213.1.1/24
+    address_pool: {start: 10.213.1.11, end: 10.213.1.42}
     max_devices: 1
     switched_max_devices: 32
     mtu: 9000
