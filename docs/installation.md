@@ -80,7 +80,8 @@ exists, and an optional untracked `.env`. See `.env.example` for overrides.
 Copy the installed example and replace every interface, MAC address, and subnet:
 
 ```bash
-sudo install -d -m 0755 /etc/vixel /var/lib/vixel
+sudo install -d -m 0755 /etc/vixel
+sudo install -d -m 0755 -o "$USER" -g "$(id -gn)" /var/lib/vixel
 sudo install -m 0644 \
   install/vixel/share/vixel/config/machine.example.yaml \
   /etc/vixel/machine.yaml
@@ -115,9 +116,19 @@ The installer also writes `/etc/linuxptp/vixel-ptp4l.conf`. This location is
 readable by Ubuntu's packaged `ptp4l` AppArmor profile; do not move the generated
 configuration under `/run/vixel` without adding an equivalent AppArmor rule.
 
-The runtime inventory is created at `/var/lib/vixel/inventory.yaml`. In an
-unprivileged development environment, Vixel falls back to
-`$XDG_STATE_HOME/vixel/inventory.yaml`.
+`/var/lib/vixel` belongs to the operator who runs `ros2 launch`, because the
+stack writes its inventory, managed camera profiles and captures there. If the
+operator cannot write it, the capture recorder cannot create
+`/var/lib/vixel/captures` and the launch shuts down. To fix an existing PC, run
+`sudo chown -R "$USER:$(id -gn)" /var/lib/vixel`.
+
+The runtime inventory is created at `/var/lib/vixel/inventory.yaml`. Only when
+that file does not exist and cannot be created does Vixel fall back to the
+development inventory `$XDG_STATE_HOME/vixel/inventory.yaml`. If an earlier
+run already built up that fallback inventory, move it to
+`/var/lib/vixel/inventory.yaml` before the next launch. An existing inventory
+that the operator cannot update stops the inventory manager with a permission
+error.
 
 ## Build and test
 

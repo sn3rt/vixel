@@ -148,8 +148,9 @@ change both files together:
 3. Find the inventory with `ros2 run vixel_manager vixel -- config paths`,
    back it up, and move each port's addresses to the new prefix. The last
    octet stays the same, so cameras keep their pool position. Run once per
-   port, adjusting both prefixes, and prefix the commands with `sudo` when the
-   inventory is under `/var/lib/vixel`:
+   port, adjusting both prefixes. Run the commands as the operator who owns
+   the inventory, not with `sudo`: `sed -i` as root would leave a root-owned
+   file that the stack can no longer update.
 
    ```bash
    inventory=/var/lib/vixel/inventory.yaml
