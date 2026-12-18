@@ -155,7 +155,7 @@ def test_broader_network_with_address_inside_camera_subnet_conflicts(tmp_path):
     ]
 
 
-def test_apply_continues_past_a_failed_conflict_probe(tmp_path, capsys):
+def test_apply_survives_a_failed_probe_and_a_missing_interface(tmp_path, capsys):
     machine = tmp_path / "machine.yaml"
     write_machine(machine, {
         "camera_link_0": {"interface": "vixel-test-absent0", "host_cidr": "10.213.0.1/24"},
@@ -166,11 +166,54 @@ def test_apply_continues_past_a_failed_conflict_probe(tmp_path, capsys):
             return SimpleNamespace(stdout="default via 192.168.8.1 dev wlp2s0\n")
         raise subprocess.CalledProcessError(1, command)
 
-    # The boot service must get past the conflict probe to the per-interface
-    # checks; here that is the (deliberately) missing interface.
-    with pytest.raises(NetworkSetupError, match="does not exist"):
-        network_setup.apply_networks(str(machine), dry_run=True, run=run)
-    assert "cannot check camera subnet conflicts" in capsys.readouterr().err
+    # Boot-time apply must neither stop at the conflict probe nor at an
+    # unplugged (absent) camera interface: both only warn.
+    network_setup.apply_networks(str(machine), dry_run=True, run=run)
+    captured = capsys.readouterr()
+    assert "cannot check camera subnet conflicts" in captured.err
+    assert "vixel-test-absent0 (camera_link_0) does not exist; skipping it" in captured.err
+    # Host tuning still ran for the links that remain.
+    assert "net.core.rmem_max" in captured.out
+
+
+def test_boot_units_source_the_workspace_that_chains_to_its_ros_distro(tmp_path):
+    executable = tmp_path / "install/vixel_network/lib/vixel_network/vixel-network-setup"
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    (tmp_path / "install/setup.bash").touch()
+
+    environment = network_setup.service_environment(executable, environ={})
+    unit = network_setup.render_network_unit(
+        environment, executable, "/etc/vixel/machine.yaml"
+    )
+
+    assert environment == f"source {tmp_path}/install/setup.bash"
+    assert "/opt/ros/" not in unit
+    assert "--machine-file /etc/vixel/machine.yaml apply" in unit
+
+
+def test_package_only_install_needs_a_ros_distro(tmp_path):
+    executable = tmp_path / "vixel_network/lib/vixel_network/vixel-network-setup"
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    package_setup = tmp_path / "vixel_network/share/vixel_network/local_setup.bash"
+    package_setup.parent.mkdir(parents=True)
+    package_setup.touch()
+
+    with pytest.raises(NetworkSetupError, match='ROS_DISTRO=\\$ROS_DISTRO'):
+        network_setup.service_environment(executable, environ={})
+
+
+def test_ptp_unit_does_not_require_network_setup_to_succeed():
+    unit = network_setup.render_ptp_unit(
+        "source /ws/install/setup.bash",
+        pathlib.Path("/ws/install/vixel_network/lib/vixel_network/vixel-ptp-supervisor"),
+        "/etc/vixel/machine.yaml",
+    )
+    assert "After=vixel-network-setup.service" in unit
+    assert "Wants=vixel-network-setup.service" in unit
+    assert "Requires=" not in unit
+    assert "Restart=on-failure" in unit
 
 
 def test_validate_fails_when_another_interface_uses_a_camera_subnet(

@@ -61,10 +61,16 @@ timing unchanged. Validate a machine under simultaneous capture with
 `ethtool -S <interface>`; increasing `rx_missed_errors` or `rx_fifo_errors`
 means aggregate camera traffic still exceeds the host path.
 
-Every managed camera NIC with a hardware clock participates in the PC-mastered
-PTP domain. `vixel-ptp-supervisor` discovers interfaces dynamically, runs one
-`ptp4l` grandmaster port per link using E2E delay measurement, and disciplines
-secondary NIC clocks to a deterministic primary with `phc2sys`.
+Every approved camera NIC with exactly one hardware clock participates in the
+PC-mastered PTP domain. When it starts, `vixel-ptp-supervisor` discovers those
+clocks, runs one `ptp4l` grandmaster port per link using E2E delay measurement,
+and disciplines secondary NIC clocks to a deterministic primary with `phc2sys`.
+Links that are unapproved, absent (for example an unplugged USB adapter), or
+without a usable hardware clock are skipped with a warning in
+`journalctl -u vixel-ptp`, so they never take PTP away from the other cameras.
+Restart `vixel-ptp.service` after plugging in a link that was absent at start.
+Likewise, `vixel-network-setup apply` warns about and skips an absent interface.
+Its NetworkManager profile from an earlier apply activates when it reappears.
 Follower offsets above 1 ms are stepped immediately: some NIC hardware clocks
 jump by several seconds when a direct camera link is unplugged, and slewing such
 an offset would otherwise keep that camera out of PTP lock for minutes.

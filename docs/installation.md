@@ -105,6 +105,12 @@ PTP immediately. Systemd starts them automatically on every subsequent boot;
 you do not need to start PTP manually again. Re-run the command after moving the
 workspace or changing which installation should own the services.
 
+The services source the workspace's `install/setup.bash`, which also loads the
+ROS distribution the workspace was built against, so no distribution is written
+into the units. Only a package-only install without a workspace `setup.bash`
+needs the distribution passed through `sudo`, for example
+`sudo env "PYTHONPATH=$PYTHONPATH" "ROS_DISTRO=$ROS_DISTRO" ...`.
+
 The installer also writes `/etc/linuxptp/vixel-ptp4l.conf`. This location is
 readable by Ubuntu's packaged `ptp4l` AppArmor profile; do not move the generated
 configuration under `/run/vixel` without adding an equivalent AppArmor rule.

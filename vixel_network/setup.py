@@ -10,7 +10,6 @@ setup(
     data_files=[
         ("share/ament_index/resource_index/packages", [f"resource/{package_name}"]),
         (f"share/{package_name}", ["package.xml"]),
-        (f"share/{package_name}/systemd", ["systemd/vixel-network-setup.service.in"]),
     ],
     install_requires=["setuptools", "PyYAML"],
     extras_require={"test": ["pytest"]},
