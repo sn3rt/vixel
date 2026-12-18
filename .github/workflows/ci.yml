@@ -95,8 +95,10 @@ jobs:
       - name: Test
         shell: bash
         run: |
+          # ROS and colcon setup scripts read unset variables, so source them
+          # before enabling nounset.
           source /opt/ros/lyrical/setup.bash
-          set -euo pipefail
           source install/setup.bash
+          set -euo pipefail
           colcon test --event-handlers console_direct+
           colcon test-result --verbose
