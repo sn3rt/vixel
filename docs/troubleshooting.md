@@ -12,6 +12,12 @@ curl --fail http://127.0.0.1:8080/api/v1/health
 Keep the SSH tunnel session open and browse to the client's
 `http://127.0.0.1:8080`, not the camera computer's private address.
 
+The gateway answers only under `127.0.0.1`, `localhost` or `[::1]` (any local
+port), so other web pages in the same browser cannot use it. A
+`403 request Host is not this gateway` means the dashboard was opened under
+another name; a `415` means an API client sent a POST, PUT, PATCH or DELETE
+without `Content-Type: application/json`.
+
 ## Camera is not discovered
 
 For GigE Vision cameras, verify carrier, the configured host address, and the

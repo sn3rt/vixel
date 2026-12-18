@@ -123,6 +123,70 @@ def is_routine_snapshot_request(path: str, status: int | str) -> bool:
     )
 
 
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+JSON_BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def allowed_gateway_hosts(bind_address: str) -> frozenset[str]:
+    """Host names the dashboard may be opened under: loopback (the SSH tunnel)
+    plus the address the gateway was explicitly bound to."""
+    address = bind_address.strip().lower().strip("[]")
+    if address in {"", "0.0.0.0", "::"}:
+        return LOOPBACK_HOSTS
+    return LOOPBACK_HOSTS | {address}
+
+
+def _authority_host(authority: str) -> str | None:
+    if "@" in authority:
+        return None
+    try:
+        return urllib.parse.urlsplit("//" + authority.strip()).hostname
+    except ValueError:
+        return None
+
+
+def request_guard_error(
+    method: str,
+    host: str | None,
+    origin: str | None,
+    content_type: str | None,
+    allowed_hosts: frozenset[str] = LOOPBACK_HOSTS,
+) -> tuple[HTTPStatus, str] | None:
+    """Refuse requests that another web page in the operator's browser forged.
+
+    The gateway has no login: it trusts whoever reaches its loopback port,
+    normally the operator through an SSH tunnel. Other sites open in that
+    browser can still fire requests at http://127.0.0.1:8080 (CSRF), or point
+    their own domain at 127.0.0.1 to read the API (DNS rebinding). Browsers
+    always send the real Host and, cross-site, an Origin; and they cannot send
+    application/json cross-site without a CORS preflight, which this server
+    never grants. Scripts and curl send no Origin and are unaffected.
+    """
+    if host is not None and _authority_host(host) not in allowed_hosts:
+        return (
+            HTTPStatus.FORBIDDEN,
+            "request Host is not this gateway; open the dashboard at "
+            "http://127.0.0.1:<port>",
+        )
+    if origin is not None:
+        parsed = urllib.parse.urlsplit(origin.strip())
+        same_origin = (
+            parsed.scheme in {"http", "https"}
+            and _authority_host(parsed.netloc) in allowed_hosts
+            and (host is None or parsed.netloc.lower() == host.strip().lower())
+        )
+        if not same_origin:
+            return HTTPStatus.FORBIDDEN, "cross-origin requests are not allowed"
+    if method in JSON_BODY_METHODS:
+        media_type = (content_type or "").split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            return (
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                f"{method} requests must send Content-Type: application/json",
+            )
+    return None
+
+
 def health_response(
     snapshot: dict[str, Any],
     last_state_at: float,
@@ -1401,6 +1465,19 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _refuse_forged_request(self, method: str) -> bool:
+        refusal = request_guard_error(
+            method,
+            self.headers.get("Host"),
+            self.headers.get("Origin"),
+            self.headers.get("Content-Type"),
+            allowed_gateway_hosts(str(getattr(self.server.node, "address", "127.0.0.1"))),
+        )
+        if refusal is None:
+            return False
+        self._error(*refusal)
+        return True
+
     def _body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
         if length > 1024 * 1024:
@@ -1417,6 +1494,8 @@ class Handler(BaseHTTPRequestHandler):
         # idle socket timeout. Streaming handlers still remain active until
         # their method returns, after which their connection is closed too.
         self.close_connection = True
+        if self._refuse_forged_request("GET"):
+            return
         parsed = urllib.parse.urlparse(self.path)
         parts = [part for part in parsed.path.split("/") if part]
         if (
@@ -1567,6 +1646,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _mutate(self, method: str):
         self.close_connection = True
+        if self._refuse_forged_request(method):
+            return
         parsed = urllib.parse.urlparse(self.path)
         parts = [part for part in parsed.path.split("/") if part]
         node = self.server.node

@@ -15,10 +15,12 @@ from vixel_web.gateway import (
     group_to_dict,
     Handler,
     VixelHTTPServer,
+    allowed_gateway_hosts,
     health_response,
     is_routine_snapshot_request,
     known_sensor_to_dict,
     recording_runtime_settings,
+    request_guard_error,
     sensor_to_dict,
 )
 
@@ -538,6 +540,86 @@ def test_capture_session_http_endpoint_forwards_lease_request():
 
     assert bytes(connection.response).startswith(b"HTTP/1.1 201 Created\r\n")
     assert captured == {"target_kind": "group", "target_ids": ["front"]}
+
+
+@pytest.mark.parametrize("host", [
+    None, "localhost", "127.0.0.1:8080", "LOCALHOST:9090", "[::1]:8080",
+])
+def test_dashboard_and_scripts_pass_the_request_guard(host):
+    origin = None if host is None else f"http://{host}"
+    assert request_guard_error("GET", host, None, None) is None
+    assert request_guard_error("POST", host, origin, "application/json") is None
+    assert request_guard_error("PATCH", host, None, "application/json; charset=utf-8") is None
+
+
+@pytest.mark.parametrize("host", [
+    "attacker.example", "attacker.example:8080", "127.0.0.1.nip.io", "evil@127.0.0.1",
+    "",
+])
+def test_dns_rebinding_host_is_refused(host):
+    status, message = request_guard_error("GET", host, None, None)
+    assert status == 403
+    assert "Host" in message
+
+
+@pytest.mark.parametrize("origin", [
+    "https://attacker.example", "null", "http://localhost:3000", "file://",
+])
+def test_cross_origin_requests_are_refused(origin):
+    status, message = request_guard_error("POST", "127.0.0.1:8080", origin, "application/json")
+    assert status == 403
+    assert "cross-origin" in message
+
+
+@pytest.mark.parametrize("content_type", [
+    None, "text/plain", "application/x-www-form-urlencoded", "multipart/form-data",
+])
+def test_mutations_without_a_json_body_type_are_refused(content_type):
+    status, message = request_guard_error("POST", "localhost", None, content_type)
+    assert status == 415
+    assert "application/json" in message
+
+
+def test_an_explicit_bind_address_is_also_a_valid_host():
+    allowed = allowed_gateway_hosts("10.213.0.1")
+    assert request_guard_error("GET", "10.213.0.1:8080", None, None, allowed) is None
+    assert request_guard_error("GET", "10.213.0.1:8080", None, None) is not None
+    assert allowed_gateway_hosts("0.0.0.0") == allowed_gateway_hosts("127.0.0.1")
+
+
+def test_forged_cross_site_post_never_reaches_the_node():
+    calls = []
+    node = SimpleNamespace(
+        record_capture=lambda group, body: calls.append(group),
+        get_logger=lambda: _Logger(),
+    )
+    request = (
+        b"POST /api/v1/groups/front/capture HTTP/1.1\r\n"
+        b"Host: 127.0.0.1:8080\r\nOrigin: https://attacker.example\r\n"
+        b"Content-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}"
+    )
+    connection = _HTTPConnection(request)
+
+    Handler(connection, ("127.0.0.1", 12345), SimpleNamespace(node=node))
+
+    assert bytes(connection.response).startswith(b"HTTP/1.1 403 Forbidden\r\n")
+    assert calls == []
+
+
+def test_rebound_domain_cannot_read_the_api():
+    node = SimpleNamespace(
+        health=lambda: (200, {"status": "ok"}),
+        get_logger=lambda: _Logger(),
+    )
+    connection = _HTTPConnection(
+        b"GET /api/v1/health HTTP/1.1\r\nHost: attacker.example:8080\r\n\r\n"
+    )
+
+    Handler(connection, ("127.0.0.1", 12345), SimpleNamespace(node=node))
+
+    response = bytes(connection.response)
+    assert response.startswith(b"HTTP/1.1 403 Forbidden\r\n")
+    assert b'"status":"ok"' not in response
 
 
 def test_http_connection_limit_returns_503_without_starting_handler_thread():
