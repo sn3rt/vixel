@@ -589,10 +589,14 @@ class GatewayNode(Node):
 
     @staticmethod
     def _resolved_inventory_path(requested: str) -> str:
+        # Mirrors vixel_manager.registry.resolve_inventory_path (this package
+        # does not depend on vixel_manager), so system info names the file the
+        # inventory manager actually uses.
         path = pathlib.Path(requested).expanduser()
-        writable_parent = next((parent for parent in [path.parent, *path.parents]
-                                if parent.exists()), None)
-        if path.exists() or (writable_parent and os.access(writable_parent, os.W_OK)):
+        writable_parent = next((parent for parent in path.parents if parent.exists()), None)
+        if path.exists() or (
+            writable_parent and os.access(writable_parent, os.W_OK | os.X_OK)
+        ):
             return str(path)
         state_home = pathlib.Path(
             os.environ.get("XDG_STATE_HOME", pathlib.Path.home() / ".local/state")

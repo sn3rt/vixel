@@ -1,3 +1,4 @@
+import os
 import pathlib
 import threading
 
@@ -8,8 +9,15 @@ from vixel_manager.registry import (
     INVENTORY_SCHEMA_VERSION,
     Registry,
     RegistryError,
+    prepare_inventory_path,
+    resolve_inventory_path,
     stable_sensor_id,
     validate_machine,
+)
+
+# Root ignores directory permissions (CI runs tests as root in a container).
+needs_permission_checks = pytest.mark.skipif(
+    os.geteuid() == 0, reason="root bypasses directory permissions"
 )
 
 
@@ -196,6 +204,64 @@ def test_overlapping_managed_networks_are_rejected():
         "end": "192.168.2.40",
     }
     with pytest.raises(RegistryError, match="overlaps"):
+        validate_machine(broken)
+
+
+@needs_permission_checks
+def test_inventory_path_prefers_an_existing_file_even_when_read_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    system = tmp_path / "var-lib-vixel"
+    system.mkdir()
+    inventory = system / "inventory.yaml"
+    inventory.write_text("schema_version: 3\n", encoding="utf-8")
+    system.chmod(0o555)
+    try:
+        # Every reader resolves the existing file; only the manager writes, and
+        # it now refuses clearly instead of forking to an empty inventory.
+        assert resolve_inventory_path(str(inventory)) == str(inventory)
+        with pytest.raises(RegistryError, match="is not writable"):
+            prepare_inventory_path(str(inventory))
+    finally:
+        system.chmod(0o755)
+
+
+def test_inventory_path_uses_a_creatable_location(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    creatable = tmp_path / "new/vixel/inventory.yaml"
+    assert resolve_inventory_path(str(creatable)) == str(creatable)
+    prepare_inventory_path(str(creatable))
+    assert creatable.parent.is_dir()
+
+
+@needs_permission_checks
+def test_inventory_path_falls_back_only_when_it_cannot_be_created(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o555)
+    try:
+        assert resolve_inventory_path(str(locked / "vixel/inventory.yaml")) == str(
+            tmp_path / "state/vixel/inventory.yaml"
+        )
+    finally:
+        locked.chmod(0o755)
+
+
+def test_packet_size_defaults_to_the_link_mtu():
+    machine = yaml.safe_load(yaml.safe_dump(MACHINE))
+    machine["managed_networks"]["left"]["mtu"] = 1500
+
+    validated = validate_machine(machine)
+
+    assert validated["managed_networks"]["left"]["packet_size"] == 1500
+    assert validated["managed_networks"]["switch"]["packet_size"] == 9000
+
+
+def test_packet_size_above_mtu_is_rejected():
+    broken = yaml.safe_load(yaml.safe_dump(MACHINE))
+    broken["managed_networks"]["left"]["mtu"] = 1500
+    broken["managed_networks"]["left"]["packet_size"] = 9000
+    with pytest.raises(RegistryError, match="packet_size 9000 exceeds its mtu 1500"):
         validate_machine(broken)
 
 

@@ -9,7 +9,12 @@ import sys
 import yaml
 from ament_index_python.packages import get_package_share_directory
 
-from .registry import RegistryError, validate_inventory, validate_machine
+from .registry import (
+    RegistryError,
+    resolve_inventory_path,
+    validate_inventory,
+    validate_machine,
+)
 
 
 def default_machine() -> str:
@@ -31,13 +36,8 @@ def default_inventory() -> str:
     override = os.environ.get("VIXEL_INVENTORY_FILE")
     if override:
         return override
-    system = pathlib.Path("/var/lib/vixel/inventory.yaml")
-    if system.exists() or os.access(system.parent, os.W_OK):
-        return str(system)
-    state_home = pathlib.Path(
-        os.environ.get("XDG_STATE_HOME", pathlib.Path.home() / ".local/state")
-    )
-    return str(state_home / "vixel/inventory.yaml")
+    # Same rule as the inventory manager, so the CLI reads the file it uses.
+    return resolve_inventory_path("/var/lib/vixel/inventory.yaml")
 
 
 def _load(path: str):

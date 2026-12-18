@@ -59,6 +59,48 @@ defaults:
   std::filesystem::remove(path);
 }
 
+TEST(GenicamConfig, DefaultsPacketSizeToTheLinkMtu)
+{
+  const auto path = std::filesystem::temp_directory_path() /
+    "vixel-genicam-packet-size.yaml";
+  std::ofstream(path) << R"(managed_networks:
+  standard:
+    interface: enp1s0
+    host_cidr: 10.213.0.1/24
+    approved: true
+    mtu: 1500
+  jumbo:
+    interface: enp2s0
+    host_cidr: 10.213.1.1/24
+    approved: true
+providers:
+  genicam: {}
+)";
+  const auto config = vixel_genicam::load_genicam_config(path.string());
+  EXPECT_EQ(config.networks.at("standard").packet_size, 1500);
+  EXPECT_EQ(config.networks.at("jumbo").mtu, 9000);
+  EXPECT_EQ(config.networks.at("jumbo").packet_size, 9000);
+  std::filesystem::remove(path);
+}
+
+TEST(GenicamConfig, RejectsPacketSizeAboveMtu)
+{
+  const auto path = std::filesystem::temp_directory_path() /
+    "vixel-genicam-oversized-packet.yaml";
+  std::ofstream(path) << R"(managed_networks:
+  link:
+    interface: enp1s0
+    host_cidr: 10.213.0.1/24
+    approved: true
+    mtu: 1500
+    packet_size: 9000
+providers:
+  genicam: {}
+)";
+  EXPECT_THROW(vixel_genicam::load_genicam_config(path.string()), std::runtime_error);
+  std::filesystem::remove(path);
+}
+
 TEST(GenicamConfig, LoadsLegacyLucidSettingsDuringMigration)
 {
   const auto path = std::filesystem::temp_directory_path() /

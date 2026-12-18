@@ -65,7 +65,15 @@ GenicamConfig load_genicam_config(const std::string & path)
     network.approved = required_boolean(
       value, "approved", "managed_networks." + network.id);
     network.gateway = read_or(value, "gateway", network.gateway);
-    network.packet_size = read_or(value, "packet_size", network.packet_size);
+    network.mtu = read_or(value, "mtu", network.mtu);
+    network.packet_size = read_or(
+      value, "packet_size", std::min<std::int64_t>(network.mtu, 9000));
+    if (network.packet_size > network.mtu) {
+      throw std::runtime_error(
+              "managed_networks." + network.id + ".packet_size " +
+              std::to_string(network.packet_size) + " exceeds its mtu " +
+              std::to_string(network.mtu));
+    }
     network.packet_delay = read_or(value, "packet_delay", network.packet_delay);
     network.transfer_slot_ms = read_or(
       value, "transfer_slot_ms", network.transfer_slot_ms);

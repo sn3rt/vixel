@@ -30,6 +30,51 @@ class RegistryError(RuntimeError):
     pass
 
 
+def development_inventory_path() -> pathlib.Path:
+    state_home = pathlib.Path(
+        os.environ.get("XDG_STATE_HOME", pathlib.Path.home() / ".local/state")
+    )
+    return state_home / "vixel/inventory.yaml"
+
+
+def resolve_inventory_path(requested: str) -> str:
+    """Return the inventory file that Vixel uses for ``requested``.
+
+    The manager, the ``vixel`` CLI and the web gateway must all agree on this
+    (the gateway, which cannot import this package, mirrors it). An existing
+    file is always the inventory. A missing one is created at the requested
+    path when its nearest existing directory is writable; otherwise an
+    unprivileged development run uses the per-user state inventory.
+    """
+    path = pathlib.Path(requested).expanduser()
+    if path.exists():
+        return str(path)
+    ancestor = next((parent for parent in path.parents if parent.exists()), None)
+    if ancestor is not None and os.access(ancestor, os.W_OK | os.X_OK):
+        return str(path)
+    return str(development_inventory_path())
+
+
+def prepare_inventory_path(path: str) -> None:
+    """Create the inventory directory and fail clearly if it is not writable.
+
+    Saving replaces the file through a temporary file in the same directory,
+    so the directory itself must be writable, not only the file.
+    """
+    directory = pathlib.Path(path).parent
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe = directory / f".vixel-write-test-{os.getpid()}"
+        probe.touch(exist_ok=False)
+        probe.unlink()
+    except OSError as error:
+        raise RegistryError(
+            f"inventory {path} cannot be updated: directory {directory} is not "
+            f"writable ({error.strerror or error}); fix its ownership or pass "
+            "another inventory_file"
+        ) from error
+
+
 def stable_sensor_id(provider: str, serial: str) -> str:
     raw = f"{provider}_{serial}".lower()
     value = re.sub(r"[^a-z0-9_]", "_", raw)
@@ -332,6 +377,13 @@ def validate_machine(data: dict[str, Any]) -> dict[str, Any]:
         network.setdefault("transfer_slot_ms", 30)
         if int(network["mtu"]) < 1500 or int(network["max_devices"]) <= 0:
             raise RegistryError(f"managed network {network_id} has invalid MTU or max_devices")
+        # The provider applies packet_size to the camera; a GigE stream packet
+        # larger than the link MTU is dropped by the host NIC, losing every frame.
+        if int(network["packet_size"]) > int(network["mtu"]):
+            raise RegistryError(
+                f"managed network {network_id} packet_size {network['packet_size']} "
+                f"exceeds its mtu {network['mtu']}"
+            )
         pool_size = int(end) - int(start) + 1
         if int(network["max_devices"]) > pool_size:
             raise RegistryError(f"managed network {network_id} max_devices exceeds its pool")
