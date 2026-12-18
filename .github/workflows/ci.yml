@@ -19,34 +19,45 @@ jobs:
     steps:
       - name: Install bootstrap tools
         run: |
-          apt-get update
+          # Ubuntu mirrors are occasionally unreachable from runners. Retry, and
+          # fail at the update itself instead of at a confusing later install.
+          echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries
+          apt-get update --error-on=any
           apt-get install -y curl git locales software-properties-common
           locale-gen en_US en_US.UTF-8
           add-apt-repository universe
 
       - name: Configure ROS repository
         shell: bash
+        env:
+          # Unauthenticated API calls share a small per-IP rate limit on runners.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version="$(curl -fsSL https://api.github.com/repos/ros-infrastructure/ros-apt-source/releases/latest \
+          version="$(curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            https://api.github.com/repos/ros-infrastructure/ros-apt-source/releases/latest \
             | sed -n 's/.*"tag_name": "\([^"]*\)".*/\1/p')"
           test -n "$version"
           curl -fsSL -o /tmp/ros2-apt-source.deb \
             "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${version}/ros2-apt-source_${version}.resolute_all.deb"
           dpkg -i /tmp/ros2-apt-source.deb
-          apt-get update
+          apt-get update --error-on=any
 
       - name: Install ROS and development tools
         run: |
           apt-get install -y linuxptp ros-lyrical-ros-base ros-dev-tools
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install workspace dependencies
         shell: bash
         run: |
           source /opt/ros/lyrical/setup.bash
           set -euo pipefail
+          # A bare Ubuntu container has rosdep installed but never initialized.
+          if [ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]; then
+            rosdep init
+          fi
           rosdep update
           rosdep install --from-paths . --ignore-src -r -y --rosdistro lyrical
 
@@ -84,8 +95,10 @@ jobs:
       - name: Test
         shell: bash
         run: |
+          # ROS and colcon setup scripts read unset variables, so source them
+          # before enabling nounset.
           source /opt/ros/lyrical/setup.bash
-          set -euo pipefail
           source install/setup.bash
+          set -euo pipefail
           colcon test --event-handlers console_direct+
           colcon test-result --verbose

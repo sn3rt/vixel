@@ -13,15 +13,23 @@ from vixel_network.ptp_supervisor import (
 )
 
 
-def network(network_id, interface):
-    return ManagedNetwork(network_id, interface, "", "192.168.1.1/24", 9000, 0, 4096)
+def network(network_id, interface, approved=True):
+    return ManagedNetwork(
+        network_id, interface, "", "10.213.0.1/24", 9000, 0, 4096, approved=approved
+    )
+
+
+def add_interface(root, interface, *clocks):
+    """Create a fake /sys/class/net/<interface> with the given PTP clocks."""
+    directory = root / interface / "device" / "ptp"
+    directory.mkdir(parents=True)
+    for clock in clocks:
+        (directory / clock).touch()
 
 
 def test_discovers_and_sorts_dynamic_hardware_clocks(tmp_path):
     for interface, clock in (("enp10s0", "ptp5"), ("enp7s0", "ptp1")):
-        directory = tmp_path / interface / "device" / "ptp"
-        directory.mkdir(parents=True)
-        (directory / clock).touch()
+        add_interface(tmp_path, interface, clock)
     ports = discover_ptp_ports(
         [network("rear", "enp10s0"), network("front", "enp7s0")], tmp_path
     )
@@ -31,9 +39,35 @@ def test_discovers_and_sorts_dynamic_hardware_clocks(tmp_path):
     ]
 
 
-def test_missing_hardware_clock_is_actionable(tmp_path):
-    with pytest.raises(NetworkSetupError, match="no hardware PTP clock"):
-        discover_ptp_ports([network("front", "enp7s0")], tmp_path)
+def test_unusable_links_are_skipped_and_the_rest_keep_ptp(tmp_path):
+    add_interface(tmp_path, "enp7s0", "ptp1")       # usable
+    add_interface(tmp_path, "enx001122")            # USB NIC without a hardware clock
+    add_interface(tmp_path, "enp9s0", "ptp2", "ptp3")  # ambiguous clocks
+    add_interface(tmp_path, "enp11s0", "ptp4")      # has a clock but is not approved
+    warnings = []
+
+    ports = discover_ptp_ports(
+        [
+            network("front", "enp7s0"),
+            network("usb", "enx001122"),
+            network("dual", "enp9s0"),
+            network("unplugged", "enp10s0"),  # absent from sysfs
+            network("new", "enp11s0", approved=False),
+        ],
+        tmp_path,
+        warn=warnings.append,
+    )
+
+    assert ports == [PtpPort("front", "enp7s0", "/dev/ptp1")]
+    assert len(warnings) == 4
+    assert any("enp10s0 does not exist" in warning for warning in warnings)
+    assert any("unapproved" in warning and "enp11s0" in warning for warning in warnings)
+
+
+def test_no_usable_hardware_clock_is_actionable(tmp_path):
+    add_interface(tmp_path, "enp7s0")
+    with pytest.raises(NetworkSetupError, match="single hardware PTP clock"):
+        discover_ptp_ports([network("front", "enp7s0")], tmp_path, warn=lambda _: None)
 
 
 def test_linuxptp_commands_use_e2e_and_primary_phc():

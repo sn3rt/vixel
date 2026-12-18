@@ -34,21 +34,40 @@ class PtpPort:
 def discover_ptp_ports(
     networks: list[ManagedNetwork],
     sysfs_root: pathlib.Path = pathlib.Path("/sys/class/net"),
+    warn: Callable[[str], None] = lambda message: print(
+        f"vixel-ptp: warning: {message}", file=sys.stderr, flush=True
+    ),
 ) -> list[PtpPort]:
+    """Return the approved camera links that have exactly one hardware clock.
+
+    Links that are unapproved, absent (an unplugged USB adapter) or without a
+    usable hardware clock are skipped with a warning, so one odd NIC does not
+    take PTP away from every other camera.
+    """
     ports: list[PtpPort] = []
     for network in sorted(networks, key=lambda item: item.network_id):
+        if not network.approved:
+            warn(f"skipping unapproved camera link {network.network_id} ({network.interface})")
+            continue
+        if not (sysfs_root / network.interface).exists():
+            warn(f"skipping {network.network_id}: interface {network.interface} does not exist")
+            continue
         ptp_dir = sysfs_root / network.interface / "device" / "ptp"
         try:
             clocks = sorted(path.name for path in ptp_dir.iterdir() if path.name.startswith("ptp"))
-        except OSError as error:
-            raise NetworkSetupError(
-                f"camera interface {network.interface} has no hardware PTP clock"
-            ) from error
+        except OSError:
+            clocks = []
         if len(clocks) != 1:
-            raise NetworkSetupError(
-                f"camera interface {network.interface} exposes {len(clocks)} PTP clocks"
+            warn(
+                f"skipping {network.network_id}: interface {network.interface} exposes "
+                f"{len(clocks)} hardware PTP clocks (needs exactly one)"
             )
+            continue
         ports.append(PtpPort(network.network_id, network.interface, f"/dev/{clocks[0]}"))
+    if not ports:
+        raise NetworkSetupError(
+            "no approved camera interface has a single hardware PTP clock"
+        )
     return ports
 
 

@@ -15,6 +15,9 @@ struct NetworkConfig
   std::string host_cidr;
   bool approved{false};
   std::string gateway{"0.0.0.0"};
+  std::int64_t mtu{9000};
+  // Defaults to min(mtu, 9000), matching vixel_manager's registry. A GigE
+  // stream packet larger than the link MTU is dropped by the host NIC.
   std::int64_t packet_size{9000};
   std::int64_t packet_delay{50000};
   int transfer_slot_ms{30};

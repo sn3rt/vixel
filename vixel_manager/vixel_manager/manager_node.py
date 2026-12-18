@@ -3,8 +3,6 @@ from __future__ import annotations
 import copy
 import ipaddress
 import json
-import os
-import pathlib
 import re
 import threading
 import time
@@ -71,7 +69,14 @@ from .camera_profiles import (
     resolve_camera_settings,
     save_managed_camera_profiles,
 )
-from .registry import Allocation, Registry, RegistryError, VALID_OPERATING_MODES
+from .registry import (
+    Allocation,
+    Registry,
+    RegistryError,
+    VALID_OPERATING_MODES,
+    prepare_inventory_path,
+    resolve_inventory_path,
+)
 from .port_status import PortStatus, PortStatusMonitor
 
 
@@ -152,7 +157,6 @@ class InventoryManager(Node):
         # rclpy may destroy a partially constructed node when startup fails.
         # Establish cleanup state before loading any fallible configuration.
         self.lock = threading.RLock()
-        self.runtime_condition = threading.Condition(self.lock)
         self.catalog_dirty = False
         self.port_status_monitor = None
         self.callback_group = ReentrantCallbackGroup()
@@ -173,7 +177,16 @@ class InventoryManager(Node):
             0.25, float(self.declare_parameter("state_publish_period_sec", 2.0).value)
         )
 
-        inventory_file = self._writable_inventory_path(str(inventory_file))
+        requested_inventory = str(inventory_file)
+        inventory_file = resolve_inventory_path(requested_inventory)
+        if inventory_file != requested_inventory:
+            self.get_logger().warning(
+                f"Cannot create {requested_inventory}; using development inventory "
+                f"{inventory_file}"
+            )
+        # An existing inventory that this process cannot update is a permission
+        # problem; fail loudly instead of silently starting an empty inventory.
+        prepare_inventory_path(inventory_file)
         self.registry = Registry(str(machine_file), inventory_file, str(legacy_file))
         self.camera_profiles_directory = str(
             self.registry.machine["camera_profiles"]["directory"]
@@ -417,26 +430,6 @@ class InventoryManager(Node):
         self.port_status_monitor.start()
         self._publish_state()
 
-    def _writable_inventory_path(self, requested: str) -> str:
-        path = pathlib.Path(requested).expanduser()
-        parent = path.parent
-        try:
-            parent.mkdir(parents=True, exist_ok=True)
-            probe = parent / ".vixel-write-test"
-            probe.touch(exist_ok=False)
-            probe.unlink()
-            return str(path)
-        except OSError:
-            state_home = pathlib.Path(
-                os.environ.get("XDG_STATE_HOME", pathlib.Path.home() / ".local/state")
-            )
-            fallback = state_home / "vixel/inventory.yaml"
-            fallback.parent.mkdir(parents=True, exist_ok=True)
-            self.get_logger().warning(
-                f"Cannot write {requested}; using development inventory {fallback}"
-            )
-            return str(fallback)
-
     def _connect_provider(self, provider: str) -> None:
         assignments_topic = f"/vixel/providers/{provider}/assignments"
         self.assignment_publishers[provider] = self.create_publisher(
@@ -640,7 +633,7 @@ class InventoryManager(Node):
                 f"{sensor.get('vendor')} {sensor.get('model')}"
             )
 
-    def _apply_camera_settings(self, request, response):
+    async def _apply_camera_settings(self, request, response):
         sensor_id = str(request.sensor_id)
         try:
             if len(request.provider_settings_json.encode("utf-8")) > 64 * 1024:
@@ -696,8 +689,8 @@ class InventoryManager(Node):
             deadline = time.monotonic() + 25.0
             effective = ""
             failure = ""
-            with self.runtime_condition:
-                while time.monotonic() < deadline:
+            while time.monotonic() < deadline:
+                with self.lock:
                     runtime = self.runtime.get(sensor_id)
                     if runtime and runtime.online:
                         applied = json.loads(runtime.applied_settings_json or "{}")
@@ -719,7 +712,10 @@ class InventoryManager(Node):
                     if provider_reacted and runtime.last_error:
                         failure = runtime.last_error
                         break
-                    self.runtime_condition.wait(timeout=0.25)
+                # Yield the executor thread while the provider restarts the
+                # camera. Blocking it here (as a condition wait did) let a few
+                # concurrent applies starve the runtime updates they wait for.
+                await self._ros_sleep(0.25)
             if not effective:
                 raise RegistryError(failure or "camera did not accept settings within 25 seconds")
 
@@ -813,7 +809,7 @@ class InventoryManager(Node):
                 self.get_logger().error(f"Unable to save known-sensor catalogue: {error}")
 
     def _provider_status(self, provider: str, message: SensorArray) -> None:
-        with self.runtime_condition:
+        with self.lock:
             provider_ids = {
                 sensor_id for sensor_id, sensor in self.registry.inventory["sensors"].items()
                 if self._runtime_provider(sensor) == provider
@@ -823,7 +819,6 @@ class InventoryManager(Node):
             for sensor in message.sensors:
                 self.runtime[sensor.sensor_id] = sensor
             self.generation += 1
-            self.runtime_condition.notify_all()
 
     def _provider_group_status(self, provider: str, message: SyncGroupArray) -> None:
         with self.lock:

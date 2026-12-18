@@ -8,7 +8,6 @@
   <license>MIT</license>
   <url type="repository">https://github.com/sn3rt/vixel</url>
 
-  <buildtool_depend>ament_python</buildtool_depend>
   <exec_depend>ethtool</exec_depend>
   <exec_depend>iproute2</exec_depend>
   <exec_depend>network-manager</exec_depend>

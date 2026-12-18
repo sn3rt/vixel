@@ -53,6 +53,7 @@ class ManagedNetwork:
     mtu: int
     rp_filter: int
     rx_ring_size: int
+    approved: bool = True
 
     @property
     def profile(self) -> str:
@@ -111,7 +112,8 @@ def load_networks(path: str) -> list[ManagedNetwork]:
         seen_interfaces.add(interface)
         seen_subnets.append(host.network)
         networks.append(ManagedNetwork(
-            network_id, interface, interface_mac, str(host), mtu, rp_filter, rx_ring_size
+            network_id, interface, interface_mac, str(host), mtu, rp_filter, rx_ring_size,
+            approved=value["approved"],
         ))
     return networks
 
@@ -253,7 +255,15 @@ def apply_networks(machine_file: str, dry_run: bool = False,
     for network in networks:
         sysfs = pathlib.Path("/sys/class/net") / network.interface
         if not sysfs.exists():
-            raise NetworkSetupError(f"managed interface {network.interface} does not exist")
+            # A USB adapter or switch port may simply be unplugged at boot. Its
+            # profile from an earlier apply still activates when it appears, so
+            # keep configuring the other links instead of failing them all.
+            print(
+                f"warning: managed interface {network.interface} ({network.network_id}) "
+                "does not exist; skipping it",
+                file=sys.stderr,
+            )
+            continue
         if network.interface == "lo" or network.interface in defaults:
             raise NetworkSetupError(
                 f"refusing to configure default-route interface {network.interface}"
@@ -278,26 +288,39 @@ def apply_networks(machine_file: str, dry_run: bool = False,
                 run(command, check=True)
 
 
-def install_service(machine_file: str, executable: str) -> None:
-    require_linuxptp()
-    if os.geteuid() != 0:
-        raise NetworkSetupError("install-service must run as root")
-    executable_path = pathlib.Path(executable).resolve()
+def service_environment(executable_path: pathlib.Path, environ=os.environ) -> str:
+    """Return the bash `source` commands that recreate the Vixel environment at boot.
+
+    colcon's workspace setup.bash also sources the ROS installation the
+    workspace was built against, so the units follow whatever distro was used
+    to build Vixel instead of assuming one.
+    """
     prefix = executable_path.parents[2]
-    setup_candidates = [
-        prefix.parent / "setup.bash",
-        prefix / "share/vixel_network/local_setup.bash",
-    ]
-    local_setup = next((path for path in setup_candidates if path.exists()), None)
-    if local_setup is None:
+    # Isolated install (install/<package>/...) first, then a merged install.
+    for workspace_setup in (prefix.parent / "setup.bash", prefix / "setup.bash"):
+        if workspace_setup.exists():
+            return f"source {shlex.quote(str(workspace_setup))}"
+    package_setup = prefix / "share/vixel_network/local_setup.bash"
+    if not package_setup.exists():
         raise NetworkSetupError("cannot locate the Vixel workspace/package setup script")
-    command = (
-        f"source /opt/ros/lyrical/setup.bash && "
-        f"source {shlex.quote(str(local_setup))} && "
-        f"exec {shlex.quote(str(executable_path))} "
-        f"--machine-file {shlex.quote(str(pathlib.Path(machine_file).resolve()))} apply"
-    )
-    unit = "\n".join([
+    # A package-only setup script does not chain to ROS: source it explicitly.
+    distro = str(environ.get("ROS_DISTRO", ""))
+    underlay = pathlib.Path("/opt/ros") / distro / "setup.bash"
+    if not distro or not underlay.exists():
+        raise NetworkSetupError(
+            "cannot locate the ROS installation for the boot services; run "
+            'install-service through sudo env "ROS_DISTRO=$ROS_DISTRO" ...'
+        )
+    return f"source {shlex.quote(str(underlay))} && source {shlex.quote(str(package_setup))}"
+
+
+def _bash_exec_start(environment: str, executable: pathlib.Path, arguments: list[str]) -> str:
+    command = f"{environment} && exec {shlex.join([str(executable), *arguments])}"
+    return f"ExecStart=/bin/bash -lc {shlex.quote(command)}"
+
+
+def render_network_unit(environment: str, executable: pathlib.Path, machine_file: str) -> str:
+    return "\n".join([
         "[Unit]",
         "Description=Configure Vixel managed sensor networks",
         "After=NetworkManager.service",
@@ -305,15 +328,49 @@ def install_service(machine_file: str, executable: str) -> None:
         "",
         "[Service]",
         "Type=oneshot",
-        f"ExecStart=/bin/bash -lc {shlex.quote(command)}",
+        _bash_exec_start(environment, executable, ["--machine-file", machine_file, "apply"]),
         "RemainAfterExit=yes",
         "",
         "[Install]",
         "WantedBy=multi-user.target",
         "",
     ])
+
+
+def render_ptp_unit(environment: str, executable: pathlib.Path, machine_file: str) -> str:
+    return "\n".join([
+        "[Unit]",
+        "Description=Vixel camera Precision Time Protocol grandmaster",
+        # Order after network setup, but do not depend on its success: that
+        # unit can fail on one link while PTP is still needed on the others.
+        "After=vixel-network-setup.service",
+        "Wants=vixel-network-setup.service",
+        "StartLimitIntervalSec=60",
+        "StartLimitBurst=5",
+        "",
+        "[Service]",
+        "Type=simple",
+        _bash_exec_start(environment, executable, ["--machine-file", machine_file]),
+        "Restart=on-failure",
+        "RestartSec=5",
+        "",
+        "[Install]",
+        "WantedBy=multi-user.target",
+        "",
+    ])
+
+
+def install_service(machine_file: str, executable: str) -> None:
+    require_linuxptp()
+    if os.geteuid() != 0:
+        raise NetworkSetupError("install-service must run as root")
+    executable_path = pathlib.Path(executable).resolve()
+    environment = service_environment(executable_path)
+    machine_path = str(pathlib.Path(machine_file).resolve())
     unit_path = pathlib.Path("/etc/systemd/system/vixel-network-setup.service")
-    unit_path.write_text(unit, encoding="utf-8")
+    unit_path.write_text(
+        render_network_unit(environment, executable_path, machine_path), encoding="utf-8"
+    )
     ptp_executable = executable_path.with_name("vixel-ptp-supervisor")
     if not ptp_executable.exists():
         discovered = shutil.which("vixel-ptp-supervisor")
@@ -325,32 +382,10 @@ def install_service(machine_file: str, executable: str) -> None:
     ptp_config_path = linuxptp_directory / "vixel-ptp4l.conf"
     ptp_config_path.write_text(render_ptp4l_config(), encoding="ascii")
     ptp_config_path.chmod(0o644)
-    ptp_command = (
-        f"source /opt/ros/lyrical/setup.bash && "
-        f"source {shlex.quote(str(local_setup))} && "
-        f"exec {shlex.quote(str(ptp_executable))} "
-        f"--machine-file {shlex.quote(str(pathlib.Path(machine_file).resolve()))}"
-    )
-    ptp_unit = "\n".join([
-        "[Unit]",
-        "Description=Vixel camera Precision Time Protocol grandmaster",
-        "After=vixel-network-setup.service",
-        "Requires=vixel-network-setup.service",
-        "StartLimitIntervalSec=60",
-        "StartLimitBurst=5",
-        "",
-        "[Service]",
-        "Type=simple",
-        f"ExecStart=/bin/bash -lc {shlex.quote(ptp_command)}",
-        "Restart=on-failure",
-        "RestartSec=5",
-        "",
-        "[Install]",
-        "WantedBy=multi-user.target",
-        "",
-    ])
     ptp_unit_path = pathlib.Path("/etc/systemd/system/vixel-ptp.service")
-    ptp_unit_path.write_text(ptp_unit, encoding="utf-8")
+    ptp_unit_path.write_text(
+        render_ptp_unit(environment, ptp_executable, machine_path), encoding="utf-8"
+    )
     subprocess.run(["systemctl", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "enable", "vixel-network-setup.service"], check=True)
     subprocess.run(["systemctl", "enable", "vixel-ptp.service"], check=True)

@@ -319,6 +319,101 @@ def test_capture_readiness_wait_yields_through_ros_sleep():
     assert pauses == [0.1]
 
 
+def settings_manager():
+    manager = InventoryManager.__new__(InventoryManager)
+    manager.lock = threading.RLock()
+    manager.generation = 1
+    manager.settings_applying = set()
+    manager.pending_camera_settings = {}
+    saved = []
+    manager.registry = SimpleNamespace(
+        inventory={
+            "sensors": {"camera_a": {"vendor": "", "model": ""}},
+            "known_sensors": {"camera_a": {}},
+        },
+        update_known_sensor=lambda sensor_id, values: saved.append((sensor_id, values)),
+    )
+    manager._cameras_capture_owned = lambda _sensor_ids: False
+    manager._validate_profile_for_sensor = lambda _profile, _sensor: None
+    manager._publish_state = lambda: None
+    manager.runtime = {
+        "camera_a": SimpleNamespace(
+            online=True, applied_settings_json='{"camera_profile": ""}', last_error=""
+        )
+    }
+    request = SimpleNamespace(
+        sensor_id="camera_a",
+        provider_settings_json='{"exposure_auto": "Off"}',
+        camera_profile="",
+        allow_offline=False,
+    )
+    response = SimpleNamespace(
+        success=False, message="", effective_settings_json="", rolled_back=False
+    )
+    return manager, saved, request, response
+
+
+def lock_is_free_for_other_threads(lock) -> bool:
+    result = []
+
+    def probe():
+        acquired = lock.acquire(blocking=False)
+        result.append(acquired)
+        if acquired:
+            lock.release()
+
+    thread = threading.Thread(target=probe)
+    thread.start()
+    thread.join()
+    return result[0]
+
+
+def test_camera_settings_wait_yields_the_executor_and_the_lock():
+    manager, saved, request, response = settings_manager()
+    pauses = []
+    lock_free = []
+
+    async def ros_sleep(seconds):
+        # While the apply waits, runtime updates (other callbacks) must be able
+        # to run: neither the thread (await) nor the manager lock may be held.
+        pauses.append(seconds)
+        lock_free.append(lock_is_free_for_other_threads(manager.lock))
+        manager.runtime["camera_a"].applied_settings_json = json.dumps(
+            {"camera_profile": "", "exposure_auto": "Off"}
+        )
+
+    manager._ros_sleep = ros_sleep
+
+    result = asyncio.run(manager._apply_camera_settings(request, response))
+
+    assert result.success, result.message
+    assert result.message == "camera settings applied and saved"
+    assert pauses == [0.25]
+    assert lock_free == [True]
+    assert saved == [("camera_a", {"camera_profile": "", "provider_settings": {
+        "exposure_auto": "Off"
+    }})]
+    assert manager.settings_applying == set()
+    assert manager.pending_camera_settings == {}
+
+
+def test_camera_settings_provider_error_rolls_back():
+    manager, saved, request, response = settings_manager()
+
+    async def ros_sleep(_seconds):
+        manager.runtime["camera_a"].last_error = "GenICam write failed"
+
+    manager._ros_sleep = ros_sleep
+
+    result = asyncio.run(manager._apply_camera_settings(request, response))
+
+    assert not result.success
+    assert result.rolled_back
+    assert result.message == "GenICam write failed; previous settings restored"
+    assert saved == []
+    assert manager.settings_applying == set()
+
+
 def test_runtime_sensor_from_previous_mode_is_not_ready():
     sensor = SimpleNamespace(
         online=True, operating_mode="preview", capture_ready=False
